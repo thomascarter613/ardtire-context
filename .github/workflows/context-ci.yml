@@ -1,0 +1,228 @@
+name: Context CI
+
+on:
+  pull_request:
+    paths:
+      - '**.md'
+      - '.github/workflows/context-ci.yml'
+      - '.github/workflows/reusable-markdown-validation.yml'
+      - '.markdownlint.json'
+      - '.markdownlint.jsonc'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'pnpm-lock.yaml'
+      - 'yarn.lock'
+  push:
+    branches:
+      - main
+    paths:
+      - '**.md'
+      - '.github/workflows/context-ci.yml'
+      - '.github/workflows/reusable-markdown-validation.yml'
+      - '.markdownlint.json'
+      - '.markdownlint.jsonc'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'pnpm-lock.yaml'
+      - 'yarn.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: context-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  markdown-and-links:
+    name: Markdown and link validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install markdown tooling
+        run: |
+          npm install --no-save \
+            markdownlint-cli2 \
+            markdown-link-check
+
+      - name: Run markdownlint
+        run: |
+          npx markdownlint-cli2 "**/*.md" "#node_modules"
+
+      - name: Check markdown links
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t files < <(find . -type f -name "*.md" -not -path "*/node_modules/*" | sort)
+
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No markdown files found."
+            exit 0
+          fi
+
+          failed=0
+
+          for file in "${files[@]}"; do
+            echo "Checking links in ${file}"
+            if ! npx markdown-link-check "${file}" \
+              --quiet \
+              --progress \
+              --retry \
+              --timeout 20; then
+              failed=1
+            fi
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more markdown link checks failed."
+            exit 1
+          fi
+
+  required-files:
+    name: Required continuity files exist
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify required files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          required_files=(
+            "README.md"
+            "AI_RULES.md"
+            "CURRENT/HANDOFF_PACKET.md"
+            "CURRENT/CURRENT_PHASE.md"
+            "CURRENT/CURRENT_PRIORITIES.md"
+            "CURRENT/ACTIVE_WORK.md"
+            "CURRENT/NEXT_ACTIONS.md"
+            "CURRENT/RECENT_CHANGES.md"
+            "SYSTEM/PROJECT_CONTEXT.md"
+            "SYSTEM/ARCHITECTURE_SUMMARY.md"
+            "SYSTEM/SYSTEM_INVARIANTS.md"
+            "SYSTEM/REPO_MAP.md"
+            "SYSTEM/AUTOMATION_BLUEPRINT.md"
+            "SYSTEM/WORKFLOW_MANIFEST.md"
+            "SYNC/SOURCE_SYNC_STATUS.md"
+            "SYNC/DOCS_SYNC_STATUS.md"
+            "SYNC/DRIFT_LOG.md"
+            "SYNC/LAST_VERIFIED_AREAS.md"
+            "SESSIONS/INDEX.md"
+          )
+
+          missing=0
+
+          for file in "${required_files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "Missing required file: $file"
+              missing=1
+            fi
+          done
+
+          if [ "$missing" -ne 0 ]; then
+            echo "One or more required continuity files are missing."
+            exit 1
+          fi
+
+  placeholder-guard:
+    name: Basic placeholder guard
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Ensure critical files are not empty
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          critical_files=(
+            "CURRENT/HANDOFF_PACKET.md"
+            "CURRENT/CURRENT_PHASE.md"
+            "CURRENT/CURRENT_PRIORITIES.md"
+            "CURRENT/ACTIVE_WORK.md"
+            "CURRENT/NEXT_ACTIONS.md"
+            "CURRENT/RECENT_CHANGES.md"
+            "SYSTEM/PROJECT_CONTEXT.md"
+            "SYSTEM/ARCHITECTURE_SUMMARY.md"
+            "SYSTEM/SYSTEM_INVARIANTS.md"
+            "SYSTEM/REPO_MAP.md"
+            "SYSTEM/AUTOMATION_BLUEPRINT.md"
+            "SYSTEM/WORKFLOW_MANIFEST.md"
+          )
+
+          failed=0
+
+          for file in "${critical_files[@]}"; do
+            if [ ! -s "$file" ]; then
+              echo "Critical file is empty: $file"
+              failed=1
+              continue
+            fi
+
+            line_count="$(grep -cve '^[[:space:]]*$' "$file" || true)"
+            if [ "${line_count}" -lt 5 ]; then
+              echo "Critical file appears too short to be usable: $file"
+              failed=1
+            fi
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more critical continuity files are empty or too short."
+            exit 1
+          fi
+
+  session-index-consistency:
+    name: Session index consistency
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate session files referenced by index
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          index_file="SESSIONS/INDEX.md"
+
+          if [ ! -f "$index_file" ]; then
+            echo "Session index file not found: $index_file"
+            exit 1
+          fi
+
+          grep -o 'SESSIONS/[0-9]\{4\}/[^`[:space:]]*\.md' "$index_file" | sort -u > /tmp/indexed_sessions.txt || true
+
+          if [ ! -s /tmp/indexed_sessions.txt ]; then
+            echo "No session file references found in session index. Skipping strict validation."
+            exit 0
+          fi
+
+          failed=0
+
+          while IFS= read -r session_file; do
+            if [ ! -f "$session_file" ]; then
+              echo "Indexed session file does not exist: $session_file"
+              failed=1
+            fi
+          done < /tmp/indexed_sessions.txt
+
+          if [ "$failed" -ne 0 ]; then
+            echo "Session index references one or more missing session files."
+            exit 1
+          fi

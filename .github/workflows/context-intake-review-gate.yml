@@ -1,0 +1,578 @@
+name: Context Intake Review Gate
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+      - ready_for_review
+      - labeled
+      - unlabeled
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Optional base ref or SHA to diff from"
+        required: false
+        default: ""
+      head_ref:
+        description: "Optional head ref or SHA to diff to"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: context-intake-review-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  enforce-intake-review:
+    name: Enforce context intake review acknowledgement
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve diff range
+        id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base_sha="${{ github.event.pull_request.base.sha }}"
+            head_sha="${{ github.event.pull_request.head.sha }}"
+            base_label="${{ github.event.pull_request.base.ref }}"
+            head_label="${{ github.event.pull_request.head.ref }}"
+            pr_number="${{ github.event.pull_request.number }}"
+          else
+            input_base="${{ github.event.inputs.base_ref }}"
+            input_head="${{ github.event.inputs.head_ref }}"
+            pr_number=""
+
+            if [[ -n "$input_base" ]]; then
+              base_sha="$(git rev-parse "$input_base")"
+              base_label="$input_base"
+            else
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+                base_label="HEAD~1"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+                base_label="initial-commit"
+              fi
+            fi
+
+            if [[ -n "$input_head" ]]; then
+              head_sha="$(git rev-parse "$input_head")"
+              head_label="$input_head"
+            else
+              head_sha="$(git rev-parse HEAD)"
+              head_label="HEAD"
+            fi
+          fi
+
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "base_label=$base_label" >> "$GITHUB_OUTPUT"
+          echo "head_label=$head_label" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
+      - name: Collect changed files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+
+          git diff --name-only "${{ steps.range.outputs.base_sha }}" "${{ steps.range.outputs.head_sha }}" \
+            | sed '/^\s*$/d' > artifacts/changed-files.txt || true
+
+      - name: Generate intake gate report
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          BASE_LABEL: ${{ steps.range.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.range.outputs.head_label }}
+          PR_NUMBER: ${{ steps.range.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          python <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          artifacts_dir = Path("artifacts")
+          changed_files_path = artifacts_dir / "changed-files.txt"
+          event_path = Path(os.environ["EVENT_PATH"])
+
+          changed_files = []
+          if changed_files_path.exists():
+            changed_files = [
+              line.strip()
+              for line in changed_files_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          changed_set = set(changed_files)
+          lowered_paths = [p.lower() for p in changed_files]
+
+          event = json.loads(event_path.read_text(encoding="utf-8"))
+          pr = event.get("pull_request") or {}
+          labels = sorted({
+            label.get("name", "").strip()
+            for label in pr.get("labels", [])
+            if label.get("name")
+          })
+
+          def bucket_for(path: str) -> str:
+            if path.startswith("CURRENT/"):
+              return "current-state"
+            if path.startswith("SYSTEM/"):
+              return "system"
+            if path.startswith("SYNC/"):
+              return "sync"
+            if path.startswith("BOOTSTRAP_PROMPTS/"):
+              return "bootstrap-prompts"
+            if path.startswith("SESSIONS/"):
+              return "sessions"
+            if path.startswith("TEMPLATES/"):
+              return "templates"
+            if path.startswith(".github/workflows/"):
+              return "automation"
+            if path == "README.md" or path == "AI_RULES.md":
+              return "root-docs"
+            return "misc"
+
+          source_coupled_files = {
+            "SYNC/SOURCE_SYNC_STATUS.md",
+            "CURRENT/ACTIVE_WORK.md",
+            "CURRENT/NEXT_ACTIONS.md",
+            "SYSTEM/ARCHITECTURE_SUMMARY.md",
+            "SYSTEM/IMPLEMENTATION_ORDER.md",
+            "SYSTEM/PROJECT_CONTEXT.md",
+            "SYSTEM/REPO_MAP.md",
+            "SYSTEM/AUTOMATION_BLUEPRINT.md",
+            "SYSTEM/WORKFLOW_MANIFEST.md",
+            "SYNC/DRIFT_LOG.md",
+            "CURRENT/RECENT_CHANGES.md",
+          }
+
+          docs_coupled_files = {
+            "SYNC/DOCS_SYNC_STATUS.md",
+            "BOOTSTRAP_PROMPTS/DOCS_MODE.md",
+            "SYSTEM/REPO_MAP.md",
+            "SYSTEM/AUTOMATION_BLUEPRINT.md",
+            "SYSTEM/WORKFLOW_MANIFEST.md",
+            "SYSTEM/PROJECT_CONTEXT.md",
+            "SYNC/DRIFT_LOG.md",
+            "CURRENT/RECENT_CHANGES.md",
+          }
+
+          source_required = any(path in source_coupled_files for path in changed_files)
+          docs_required = any(path in docs_coupled_files for path in changed_files)
+
+          session_related = any(path.startswith("SESSIONS/") for path in changed_files)
+          handoff_related = "CURRENT/HANDOFF_PACKET.md" in changed_set
+          template_related = any(path.startswith("TEMPLATES/") for path in changed_files)
+          bootstrap_related = any(path.startswith("BOOTSTRAP_PROMPTS/") for path in changed_files)
+          automation_related = any(path.startswith(".github/workflows/") for path in changed_files)
+
+          internal_only_required = bool(changed_files) and not source_required and not docs_required
+
+          source_reviewed = "source-sync-reviewed" in labels
+          source_not_needed = "source-sync-not-needed" in labels
+          docs_reviewed = "docs-sync-reviewed" in labels
+          docs_not_needed = "docs-sync-not-needed" in labels
+          internal_only = "context-internal-only" in labels
+
+          failures = []
+          warnings = []
+
+          if source_reviewed and source_not_needed:
+            failures.append(
+              "Conflicting source sync labels detected: both `source-sync-reviewed` and `source-sync-not-needed` are present."
+            )
+
+          if docs_reviewed and docs_not_needed:
+            failures.append(
+              "Conflicting docs sync labels detected: both `docs-sync-reviewed` and `docs-sync-not-needed` are present."
+            )
+
+          if internal_only and (source_reviewed or source_not_needed or docs_reviewed or docs_not_needed):
+            failures.append(
+              "Conflicting provenance labels detected: `context-internal-only` cannot be combined with source/docs sync labels."
+            )
+
+          if source_required and not (source_reviewed or source_not_needed):
+            failures.append(
+              "Source-related continuity changes were detected, but neither `source-sync-reviewed` nor `source-sync-not-needed` is present."
+            )
+
+          if docs_required and not (docs_reviewed or docs_not_needed):
+            failures.append(
+              "Docs-related continuity changes were detected, but neither `docs-sync-reviewed` nor `docs-sync-not-needed` is present."
+            )
+
+          if internal_only_required and not internal_only:
+            failures.append(
+              "Context-only maintenance changes were detected, but `context-internal-only` is not present."
+            )
+
+          if internal_only and (source_required or docs_required):
+            failures.append(
+              "`context-internal-only` is present, but this PR changes files that are coupled to source/docs sync state."
+            )
+
+          if source_not_needed and source_required:
+            warnings.append(
+              "A human marked source sync as not needed even though source-coupled context files changed."
+            )
+
+          if docs_not_needed and docs_required:
+            warnings.append(
+              "A human marked docs sync as not needed even though docs-coupled context files changed."
+            )
+
+          if session_related and "SESSIONS/INDEX.md" not in changed_set:
+            warnings.append(
+              "Session files changed but `SESSIONS/INDEX.md` was not updated."
+            )
+
+          if handoff_related and not (
+            "CURRENT/RECENT_CHANGES.md" in changed_set or "CURRENT/NEXT_ACTIONS.md" in changed_set
+          ):
+            warnings.append(
+              "`CURRENT/HANDOFF_PACKET.md` changed without a corresponding update to `CURRENT/RECENT_CHANGES.md` or `CURRENT/NEXT_ACTIONS.md`."
+            )
+
+          if "SYNC/DRIFT_LOG.md" in changed_set and not (
+            "SYNC/SOURCE_SYNC_STATUS.md" in changed_set or "SYNC/DOCS_SYNC_STATUS.md" in changed_set
+          ):
+            warnings.append(
+              "`SYNC/DRIFT_LOG.md` changed without an accompanying source or docs sync status update."
+            )
+
+          if automation_related:
+            warnings.append(
+              "Context-repo automation changed. Confirm that workflow inventory and operating rules remain accurate."
+            )
+
+          if bootstrap_related and "AI_RULES.md" not in changed_set:
+            warnings.append(
+              "Bootstrap prompt files changed. Confirm whether `AI_RULES.md` should also be reviewed or updated."
+            )
+
+          if template_related and "README.md" not in changed_set:
+            warnings.append(
+              "Template changes may affect contributor guidance. Confirm whether `README.md` should also be reviewed."
+            )
+
+          gate_passed = len(failures) == 0
+          bucket_counts = dict(Counter(bucket_for(path) for path in changed_files))
+
+          suggested_review_targets = []
+
+          def add_target(path: str, reason: str) -> None:
+            candidate = {"path": path, "reason": reason}
+            if candidate not in suggested_review_targets:
+              suggested_review_targets.append(candidate)
+
+          if source_required:
+            add_target(
+              "SYNC/SOURCE_SYNC_STATUS.md",
+              "Source-coupled continuity files changed and source sync acknowledgement is required."
+            )
+
+          if docs_required:
+            add_target(
+              "SYNC/DOCS_SYNC_STATUS.md",
+              "Docs-coupled continuity files changed and docs sync acknowledgement is required."
+            )
+
+          if handoff_related:
+            add_target(
+              "CURRENT/RECENT_CHANGES.md",
+              "Handoff changes should usually be paired with a recent changes update."
+            )
+            add_target(
+              "CURRENT/NEXT_ACTIONS.md",
+              "Handoff changes should usually be paired with updated next actions."
+            )
+
+          if session_related:
+            add_target(
+              "SESSIONS/INDEX.md",
+              "Session changes should usually be reflected in the session index."
+            )
+
+          if automation_related:
+            add_target(
+              "SYSTEM/WORKFLOW_MANIFEST.md",
+              "Workflow changes may require workflow inventory updates."
+            )
+            add_target(
+              "SYSTEM/AUTOMATION_BLUEPRINT.md",
+              "Workflow changes may require automation blueprint updates."
+            )
+
+          payload = {
+            "repository": os.environ.get("REPOSITORY", ""),
+            "event_name": os.environ.get("EVENT_NAME", ""),
+            "run_url": f"{os.environ.get('SERVER_URL', '')}/{os.environ.get('REPOSITORY', '')}/actions/runs/{os.environ.get('RUN_ID', '')}",
+            "run_number": os.environ.get("RUN_NUMBER", ""),
+            "pull_request_number": os.environ.get("PR_NUMBER", ""),
+            "base": {
+              "label": os.environ.get("BASE_LABEL", ""),
+              "sha": os.environ.get("BASE_SHA", ""),
+            },
+            "head": {
+              "label": os.environ.get("HEAD_LABEL", ""),
+              "sha": os.environ.get("HEAD_SHA", ""),
+            },
+            "changed_file_count": len(changed_files),
+            "changed_files": changed_files,
+            "bucket_counts": bucket_counts,
+            "signals": {
+              "source_required": source_required,
+              "docs_required": docs_required,
+              "internal_only_required": internal_only_required,
+              "session_related": session_related,
+              "handoff_related": handoff_related,
+              "template_related": template_related,
+              "bootstrap_related": bootstrap_related,
+              "automation_related": automation_related,
+            },
+            "labels": labels,
+            "label_state": {
+              "source_reviewed": source_reviewed,
+              "source_not_needed": source_not_needed,
+              "docs_reviewed": docs_reviewed,
+              "docs_not_needed": docs_not_needed,
+              "internal_only": internal_only,
+            },
+            "suggested_review_targets": suggested_review_targets,
+            "gate_passed": gate_passed,
+            "failures": failures,
+            "warnings": warnings,
+            "boundary_note": (
+              "This workflow enforces provenance and acknowledgement within the canonical continuity layer only. "
+              "It does not write to the source repo and does not write to the docs repo."
+            ),
+            "required_labels_reference": {
+              "source": ["source-sync-reviewed", "source-sync-not-needed"],
+              "docs": ["docs-sync-reviewed", "docs-sync-not-needed"],
+              "internal_only": ["context-internal-only"],
+            },
+          }
+
+          json_path = artifacts_dir / "context-intake-review-gate.json"
+          json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+          lines = []
+          lines.append("# Context Intake Review Gate")
+          lines.append("")
+          lines.append("> This check enforces explicit provenance and review acknowledgement for continuity-layer updates.")
+          lines.append("")
+          lines.append("## Boundary note")
+          lines.append("")
+          lines.append(payload["boundary_note"])
+          lines.append("")
+          lines.append("## Result")
+          lines.append("")
+          lines.append(f"- **Gate passed:** `{'yes' if gate_passed else 'no'}`")
+          lines.append(f"- **Repository:** `{payload['repository']}`")
+          lines.append(f"- **Trigger:** `{payload['event_name']}`")
+          if payload["pull_request_number"]:
+            lines.append(f"- **Pull request:** `#{payload['pull_request_number']}`")
+          lines.append(f"- **Compare:** `{payload['base']['label']}` → `{payload['head']['label']}`")
+          lines.append(f"- **Changed files:** `{payload['changed_file_count']}`")
+          lines.append(f"- **Run URL:** `{payload['run_url']}`")
+          lines.append("")
+          lines.append("## Required labels")
+          lines.append("")
+          lines.append("- Source-coupled updates: `source-sync-reviewed` or `source-sync-not-needed`")
+          lines.append("- Docs-coupled updates: `docs-sync-reviewed` or `docs-sync-not-needed`")
+          lines.append("- Internal-only continuity maintenance: `context-internal-only`")
+          lines.append("")
+          lines.append("## Current labels on PR")
+          lines.append("")
+          if labels:
+            for label in labels:
+              lines.append(f"- `{label}`")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Requirements detected")
+          lines.append("")
+          lines.append(f"- **Source acknowledgement required:** `{'yes' if source_required else 'no'}`")
+          lines.append(f"- **Docs acknowledgement required:** `{'yes' if docs_required else 'no'}`")
+          lines.append(f"- **Internal-only label required:** `{'yes' if internal_only_required else 'no'}`")
+          lines.append("")
+          lines.append("## Signal table")
+          lines.append("")
+          lines.append("| Signal | Detected |")
+          lines.append("|---|---|")
+          for key, label in [
+            ("source_required", "source-coupled change detected"),
+            ("docs_required", "docs-coupled change detected"),
+            ("internal_only_required", "internal-only maintenance path"),
+            ("session_related", "session files changed"),
+            ("handoff_related", "handoff packet changed"),
+            ("template_related", "template files changed"),
+            ("bootstrap_related", "bootstrap prompt files changed"),
+            ("automation_related", "automation files changed"),
+          ]:
+            lines.append(f"| {label} | {'yes' if payload['signals'][key] else 'no'} |")
+          lines.append("")
+          lines.append("## Suggested review targets")
+          lines.append("")
+          if suggested_review_targets:
+            for item in suggested_review_targets:
+              lines.append(f"- **{item['path']}** — {item['reason']}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Failures")
+          lines.append("")
+          if failures:
+            for item in failures:
+              lines.append(f"- {item}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Warnings")
+          lines.append("")
+          if warnings:
+            for item in warnings:
+              lines.append(f"- {item}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Changed area buckets")
+          lines.append("")
+          if bucket_counts:
+            for bucket, count in sorted(bucket_counts.items()):
+              lines.append(f"- `{bucket}`: {count}")
+          else:
+            lines.append("- No changed files detected.")
+          lines.append("")
+          lines.append("## Changed files")
+          lines.append("")
+          if changed_files:
+            for path in changed_files:
+              lines.append(f"- `{path}`")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Machine-readable artifact")
+          lines.append("")
+          lines.append("- `artifacts/context-intake-review-gate.json`")
+
+          md_path = artifacts_dir / "context-intake-review-gate.md"
+          md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"gate_passed={'true' if gate_passed else 'false'}\n")
+          PY
+
+      - name: Publish step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/context-intake-review-gate.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload gate artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-intake-review-gate
+          path: |
+            artifacts/context-intake-review-gate.md
+            artifacts/context-intake-review-gate.json
+            artifacts/changed-files.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upsert pull request comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const marker = '<!-- context-intake-review-gate -->';
+            const path = 'artifacts/context-intake-review-gate.md';
+            let body = fs.readFileSync(path, 'utf8');
+
+            if (body.length > 60000) {
+              body = body.slice(0, 59000) + '\n\n_Comment truncated. See workflow artifacts for full gate report._';
+            }
+
+            body = `${marker}\n${body}`;
+
+            const issue_number = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100
+              }
+            );
+
+            const existing = comments.find(comment =>
+              comment.user &&
+              comment.user.type === 'Bot' &&
+              typeof comment.body === 'string' &&
+              comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }
+
+      - name: Enforce gate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ steps.gate.outputs.gate_passed }}" != "true" ]]; then
+            echo "Context intake review gate failed."
+            exit 1
+          fi

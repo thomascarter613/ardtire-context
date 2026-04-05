@@ -1,0 +1,576 @@
+name: Context Consistency Check
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+      - ready_for_review
+    branches:
+      - main
+      - master
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Optional base ref or SHA to diff from"
+        required: false
+        default: ""
+      head_ref:
+        description: "Optional head ref or SHA to diff to"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: context-consistency-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-consistency:
+    name: Check continuity-layer consistency
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve diff range
+        id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base_sha="${{ github.event.pull_request.base.sha }}"
+            head_sha="${{ github.event.pull_request.head.sha }}"
+            base_label="${{ github.event.pull_request.base.ref }}"
+            head_label="${{ github.event.pull_request.head.ref }}"
+            pr_number="${{ github.event.pull_request.number }}"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            base_sha="${{ github.event.before }}"
+            head_sha="${{ github.sha }}"
+            base_label="${{ github.event.repository.default_branch }}"
+            head_label="${{ github.ref_name }}"
+            pr_number=""
+
+            if [[ "$base_sha" == "$ZERO_SHA" || -z "$base_sha" ]]; then
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+              fi
+            fi
+          else
+            input_base="${{ github.event.inputs.base_ref }}"
+            input_head="${{ github.event.inputs.head_ref }}"
+            pr_number=""
+
+            if [[ -n "$input_base" ]]; then
+              base_sha="$(git rev-parse "$input_base")"
+              base_label="$input_base"
+            else
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+                base_label="HEAD~1"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+                base_label="initial-commit"
+              fi
+            fi
+
+            if [[ -n "$input_head" ]]; then
+              head_sha="$(git rev-parse "$input_head")"
+              head_label="$input_head"
+            else
+              head_sha="$(git rev-parse HEAD)"
+              head_label="HEAD"
+            fi
+          fi
+
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "base_label=$base_label" >> "$GITHUB_OUTPUT"
+          echo "head_label=$head_label" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
+      - name: Collect diff inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+
+          git diff --name-only "${{ steps.range.outputs.base_sha }}" "${{ steps.range.outputs.head_sha }}" \
+            | sed '/^\s*$/d' > artifacts/changed-files.txt || true
+
+          git ls-files > artifacts/tracked-files.txt
+
+      - name: Run consistency checks
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          BASE_LABEL: ${{ steps.range.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.range.outputs.head_label }}
+          PR_NUMBER: ${{ steps.range.outputs.pr_number }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_OUTPUT: ${{ env.GITHUB_OUTPUT }}
+        run: |
+          set -euo pipefail
+
+          python <<'PY'
+          import json
+          import os
+          import re
+          from collections import Counter
+          from pathlib import Path
+
+          repo_root = Path(".")
+          artifacts_dir = Path("artifacts")
+          changed_files_path = artifacts_dir / "changed-files.txt"
+          tracked_files_path = artifacts_dir / "tracked-files.txt"
+
+          changed_files = []
+          if changed_files_path.exists():
+            changed_files = [
+              line.strip()
+              for line in changed_files_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          tracked_files = []
+          if tracked_files_path.exists():
+            tracked_files = [
+              line.strip()
+              for line in tracked_files_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          tracked_set = set(tracked_files)
+          changed_set = set(changed_files)
+
+          required_files = [
+            "README.md",
+            "AI_RULES.md",
+            "CURRENT/HANDOFF_PACKET.md",
+            "CURRENT/CURRENT_PHASE.md",
+            "CURRENT/CURRENT_PRIORITIES.md",
+            "CURRENT/ACTIVE_WORK.md",
+            "CURRENT/BLOCKERS.md",
+            "CURRENT/OPEN_QUESTIONS.md",
+            "CURRENT/RECENT_CHANGES.md",
+            "CURRENT/NEXT_ACTIONS.md",
+            "SYSTEM/PROJECT_CONTEXT.md",
+            "SYSTEM/ARCHITECTURE_SUMMARY.md",
+            "SYSTEM/SYSTEM_INVARIANTS.md",
+            "SYSTEM/REPO_MAP.md",
+            "SYSTEM/DOMAIN_SUMMARY.md",
+            "SYSTEM/DECISION_LOG_INDEX.md",
+            "SYSTEM/IMPLEMENTATION_ORDER.md",
+            "SYSTEM/AUTOMATION_BLUEPRINT.md",
+            "SYSTEM/WORKFLOW_MANIFEST.md",
+            "BOOTSTRAP_PROMPTS/NEW_CHAT_BOOTSTRAP.md",
+            "BOOTSTRAP_PROMPTS/IMPLEMENTATION_MODE.md",
+            "BOOTSTRAP_PROMPTS/DOCS_MODE.md",
+            "BOOTSTRAP_PROMPTS/CONTEXT_COMPILATION_MODE.md",
+            "SYNC/SOURCE_SYNC_STATUS.md",
+            "SYNC/DOCS_SYNC_STATUS.md",
+            "SYNC/DRIFT_LOG.md",
+            "SYNC/LAST_VERIFIED_AREAS.md",
+            "SESSIONS/INDEX.md",
+            "TEMPLATES/SESSION_HANDOFF_TEMPLATE.md",
+            "TEMPLATES/CURRENT_PRIORITIES_TEMPLATE.md",
+            "TEMPLATES/RECENT_CHANGES_TEMPLATE.md",
+            "TEMPLATES/ACTIVE_WORK_TEMPLATE.md",
+          ]
+
+          required_workflows = [
+            ".github/workflows/context-ci.yml",
+            ".github/workflows/context-generated-refresh.yml",
+            ".github/workflows/context-staleness-check.yml",
+            ".github/workflows/context-intake-review-gate.yml",
+            ".github/workflows/context-impact-summary.yml",
+            ".github/workflows/context-consistency-check.yml",
+          ]
+
+          failures = []
+          warnings = []
+          review_targets = []
+
+          def add_target(path: str, reason: str) -> None:
+            candidate = {"path": path, "reason": reason}
+            if candidate not in review_targets:
+              review_targets.append(candidate)
+
+          for path in required_files:
+            if path not in tracked_set:
+              failures.append(f"Missing required canonical context file: `{path}`")
+
+          for path in required_workflows:
+            if path not in tracked_set:
+              failures.append(f"Missing required context workflow file: `{path}`")
+
+          def read_text(path_str: str):
+            path = repo_root / path_str
+            if not path.exists():
+              return None
+            try:
+              return path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+              failures.append(f"File is not valid UTF-8: `{path_str}`")
+              return None
+
+          def has_heading(text: str) -> bool:
+            return any(line.startswith("#") for line in text.splitlines())
+
+          markdown_like = [
+            p for p in tracked_files
+            if p.endswith(".md") or p.endswith(".mdx")
+          ]
+
+          for path in markdown_like:
+            text = read_text(path)
+            if text is None:
+              continue
+
+            if text.strip() == "":
+              warnings.append(f"Markdown file is empty: `{path}`")
+
+            if not has_heading(text):
+              warnings.append(f"Markdown file has no heading: `{path}`")
+
+            for idx, line in enumerate(text.splitlines(), start=1):
+              if line.rstrip() != line:
+                warnings.append(f"Trailing whitespace detected in `{path}` at line {idx}")
+                break
+
+          sessions_index_text = read_text("SESSIONS/INDEX.md") or ""
+          session_files = sorted(
+            p for p in tracked_files
+            if p.startswith("SESSIONS/") and p.endswith(".md") and p != "SESSIONS/INDEX.md"
+          )
+
+          for session_file in session_files:
+            basename = Path(session_file).name
+            if basename not in sessions_index_text:
+              failures.append(
+                f"Session file is not referenced in `SESSIONS/INDEX.md`: `{session_file}`"
+              )
+
+          session_pattern = re.compile(r"^SESSIONS/\d{4}/\d{4}-\d{2}-\d{2}-session-\d{2}\.md$")
+          for session_file in session_files:
+            if not session_pattern.match(session_file):
+              warnings.append(
+                f"Session file does not match expected naming convention: `{session_file}`"
+              )
+
+          current_files = [
+            "CURRENT/HANDOFF_PACKET.md",
+            "CURRENT/CURRENT_PHASE.md",
+            "CURRENT/CURRENT_PRIORITIES.md",
+            "CURRENT/ACTIVE_WORK.md",
+            "CURRENT/BLOCKERS.md",
+            "CURRENT/OPEN_QUESTIONS.md",
+            "CURRENT/RECENT_CHANGES.md",
+            "CURRENT/NEXT_ACTIONS.md",
+          ]
+          for path in current_files:
+            if path not in tracked_set:
+              continue
+            text = read_text(path)
+            if text is None:
+              continue
+            if len(text.strip()) < 20:
+              warnings.append(f"Current-state file appears unusually minimal: `{path}`")
+
+          if "CURRENT/HANDOFF_PACKET.md" in changed_set and not (
+            "CURRENT/RECENT_CHANGES.md" in changed_set or "CURRENT/NEXT_ACTIONS.md" in changed_set
+          ):
+            warnings.append(
+              "`CURRENT/HANDOFF_PACKET.md` changed without a corresponding update to `CURRENT/RECENT_CHANGES.md` or `CURRENT/NEXT_ACTIONS.md`."
+            )
+            add_target("CURRENT/RECENT_CHANGES.md", "Handoff changes should usually be paired with recent changes.")
+            add_target("CURRENT/NEXT_ACTIONS.md", "Handoff changes should usually be paired with next actions.")
+
+          session_changes = [p for p in changed_files if p.startswith("SESSIONS/") and p != "SESSIONS/INDEX.md"]
+          if session_changes and "SESSIONS/INDEX.md" not in changed_set:
+            warnings.append(
+              "Session files changed without a corresponding `SESSIONS/INDEX.md` update."
+            )
+            add_target("SESSIONS/INDEX.md", "Session changes should usually be reflected in the session index.")
+
+          if "SYNC/DRIFT_LOG.md" in changed_set and not (
+            "SYNC/SOURCE_SYNC_STATUS.md" in changed_set or "SYNC/DOCS_SYNC_STATUS.md" in changed_set
+          ):
+            warnings.append(
+              "`SYNC/DRIFT_LOG.md` changed without an accompanying source or docs sync status update."
+            )
+            add_target("SYNC/SOURCE_SYNC_STATUS.md", "Drift changes may require source sync reconciliation.")
+            add_target("SYNC/DOCS_SYNC_STATUS.md", "Drift changes may require docs sync reconciliation.")
+
+          workflow_changes = [p for p in changed_files if p.startswith(".github/workflows/")]
+          if workflow_changes and not (
+            "SYSTEM/WORKFLOW_MANIFEST.md" in changed_set or "SYSTEM/AUTOMATION_BLUEPRINT.md" in changed_set
+          ):
+            warnings.append(
+              "Context workflow files changed without an update to `SYSTEM/WORKFLOW_MANIFEST.md` or `SYSTEM/AUTOMATION_BLUEPRINT.md`."
+            )
+            add_target("SYSTEM/WORKFLOW_MANIFEST.md", "Workflow changes should usually be reflected in the manifest.")
+            add_target("SYSTEM/AUTOMATION_BLUEPRINT.md", "Workflow changes should usually be reflected in the automation blueprint.")
+
+          bootstrap_changes = [p for p in changed_files if p.startswith("BOOTSTRAP_PROMPTS/")]
+          if bootstrap_changes and "AI_RULES.md" not in changed_set:
+            warnings.append(
+              "Bootstrap prompt files changed without an accompanying `AI_RULES.md` review/update."
+            )
+            add_target("AI_RULES.md", "Bootstrap prompt changes may require AI rules reconciliation.")
+
+          template_changes = [p for p in changed_files if p.startswith("TEMPLATES/")]
+          if template_changes and "README.md" not in changed_set:
+            warnings.append(
+              "Template files changed without an accompanying `README.md` review/update."
+            )
+            add_target("README.md", "Template changes may require contributor guidance updates.")
+
+          sync_status_texts = {}
+          for path in [
+            "SYNC/SOURCE_SYNC_STATUS.md",
+            "SYNC/DOCS_SYNC_STATUS.md",
+            "SYNC/DRIFT_LOG.md",
+            "SYNC/LAST_VERIFIED_AREAS.md",
+          ]:
+            if path in tracked_set:
+              sync_status_texts[path] = read_text(path) or ""
+
+          if "SYNC/LAST_VERIFIED_AREAS.md" in tracked_set:
+            if len(sync_status_texts["SYNC/LAST_VERIFIED_AREAS.md"].strip()) < 20:
+              warnings.append("`SYNC/LAST_VERIFIED_AREAS.md` appears unusually minimal.")
+
+          bucket_counts = dict(Counter(
+            "current-state" if p.startswith("CURRENT/") else
+            "system" if p.startswith("SYSTEM/") else
+            "sync" if p.startswith("SYNC/") else
+            "bootstrap-prompts" if p.startswith("BOOTSTRAP_PROMPTS/") else
+            "sessions" if p.startswith("SESSIONS/") else
+            "templates" if p.startswith("TEMPLATES/") else
+            "automation" if p.startswith(".github/workflows/") else
+            "root-docs" if p in {"README.md", "AI_RULES.md"} else
+            "misc"
+            for p in changed_files
+          ))
+
+          check_passed = len(failures) == 0
+
+          payload = {
+            "repository": os.environ.get("REPOSITORY", ""),
+            "event_name": os.environ.get("EVENT_NAME", ""),
+            "run_url": f"{os.environ.get('SERVER_URL', '')}/{os.environ.get('REPOSITORY', '')}/actions/runs/{os.environ.get('RUN_ID', '')}",
+            "run_number": os.environ.get("RUN_NUMBER", ""),
+            "ref_name": os.environ.get("REF_NAME", ""),
+            "pull_request_number": os.environ.get("PR_NUMBER", ""),
+            "base": {
+              "label": os.environ.get("BASE_LABEL", ""),
+              "sha": os.environ.get("BASE_SHA", ""),
+            },
+            "head": {
+              "label": os.environ.get("HEAD_LABEL", ""),
+              "sha": os.environ.get("HEAD_SHA", ""),
+            },
+            "changed_file_count": len(changed_files),
+            "changed_files": changed_files,
+            "tracked_file_count": len(tracked_files),
+            "required_file_count": len(required_files),
+            "required_workflow_count": len(required_workflows),
+            "bucket_counts": bucket_counts,
+            "review_targets": review_targets,
+            "check_passed": check_passed,
+            "failures": failures,
+            "warnings": warnings,
+            "boundary_note": (
+              "This workflow validates internal continuity-layer structure and relationships only. "
+              "It does not write to the source repo and does not write to the docs repo."
+            ),
+          }
+
+          json_path = artifacts_dir / "context-consistency-check.json"
+          json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+          lines = []
+          lines.append("# Context Consistency Check")
+          lines.append("")
+          lines.append("> This check validates internal structure and expected document relationships within the canonical continuity layer.")
+          lines.append("")
+          lines.append("## Boundary note")
+          lines.append("")
+          lines.append(payload["boundary_note"])
+          lines.append("")
+          lines.append("## Result")
+          lines.append("")
+          lines.append(f"- **Check passed:** `{'yes' if check_passed else 'no'}`")
+          lines.append(f"- **Repository:** `{payload['repository']}`")
+          lines.append(f"- **Trigger:** `{payload['event_name']}`")
+          if payload["pull_request_number"]:
+            lines.append(f"- **Pull request:** `#{payload['pull_request_number']}`")
+          lines.append(f"- **Compare:** `{payload['base']['label']}` → `{payload['head']['label']}`")
+          lines.append(f"- **Changed files:** `{payload['changed_file_count']}`")
+          lines.append(f"- **Tracked files:** `{payload['tracked_file_count']}`")
+          lines.append(f"- **Run URL:** `{payload['run_url']}`")
+          lines.append("")
+          lines.append("## Required-set coverage")
+          lines.append("")
+          lines.append(f"- **Required canonical files checked:** `{payload['required_file_count']}`")
+          lines.append(f"- **Required context workflows checked:** `{payload['required_workflow_count']}`")
+          lines.append("")
+          lines.append("## Suggested review targets")
+          lines.append("")
+          if review_targets:
+            for item in review_targets:
+              lines.append(f"- **{item['path']}** — {item['reason']}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Failures")
+          lines.append("")
+          if failures:
+            for item in failures:
+              lines.append(f"- {item}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Warnings")
+          lines.append("")
+          if warnings:
+            for item in warnings[:200]:
+              lines.append(f"- {item}")
+            if len(warnings) > 200:
+              lines.append(f"- _{len(warnings) - 200} additional warnings omitted from markdown artifact_")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Changed area buckets")
+          lines.append("")
+          if bucket_counts:
+            for bucket, count in sorted(bucket_counts.items()):
+              lines.append(f"- `{bucket}`: {count}")
+          else:
+            lines.append("- No changed files detected.")
+          lines.append("")
+          lines.append("## Changed files")
+          lines.append("")
+          if changed_files:
+            for path in changed_files:
+              lines.append(f"- `{path}`")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Machine-readable artifact")
+          lines.append("")
+          lines.append("- `artifacts/context-consistency-check.json`")
+
+          md_path = artifacts_dir / "context-consistency-check.md"
+          md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"check_passed={'true' if check_passed else 'false'}\n")
+          PY
+
+      - name: Publish step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/context-consistency-check.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload consistency artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-consistency-check
+          path: |
+            artifacts/context-consistency-check.md
+            artifacts/context-consistency-check.json
+            artifacts/changed-files.txt
+            artifacts/tracked-files.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upsert pull request comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const marker = '<!-- context-consistency-check -->';
+            const path = 'artifacts/context-consistency-check.md';
+            let body = fs.readFileSync(path, 'utf8');
+
+            if (body.length > 60000) {
+              body = body.slice(0, 59000) + '\n\n_Comment truncated. See workflow artifacts for full report._';
+            }
+
+            body = `${marker}\n${body}`;
+
+            const issue_number = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100
+              }
+            );
+
+            const existing = comments.find(comment =>
+              comment.user &&
+              comment.user.type === 'Bot' &&
+              typeof comment.body === 'string' &&
+              comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }
+
+      - name: Enforce consistency check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ steps.check.outputs.check_passed }}" != "true" ]]; then
+            echo "Context consistency check failed."
+            exit 1
+          fi

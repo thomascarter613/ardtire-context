@@ -1,0 +1,626 @@
+name: Context Cross-Repo Readiness Summary
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    branches:
+      - main
+      - master
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Optional base ref or SHA to diff from"
+        required: false
+        default: ""
+      head_ref:
+        description: "Optional head ref or SHA to diff to"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: context-cross-repo-readiness-summary-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  summarize-readiness:
+    name: Summarize cross-repo readiness from context records
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve diff range
+        id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base_sha="${{ github.event.pull_request.base.sha }}"
+            head_sha="${{ github.event.pull_request.head.sha }}"
+            base_label="${{ github.event.pull_request.base.ref }}"
+            head_label="${{ github.event.pull_request.head.ref }}"
+            pr_number="${{ github.event.pull_request.number }}"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            base_sha="${{ github.event.before }}"
+            head_sha="${{ github.sha }}"
+            base_label="${{ github.event.repository.default_branch }}"
+            head_label="${{ github.ref_name }}"
+            pr_number=""
+
+            if [[ "$base_sha" == "$ZERO_SHA" || -z "$base_sha" ]]; then
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+              fi
+            fi
+          else
+            input_base="${{ github.event.inputs.base_ref }}"
+            input_head="${{ github.event.inputs.head_ref }}"
+            pr_number=""
+
+            if [[ -n "$input_base" ]]; then
+              base_sha="$(git rev-parse "$input_base")"
+              base_label="$input_base"
+            else
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+                base_label="HEAD~1"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+                base_label="initial-commit"
+              fi
+            fi
+
+            if [[ -n "$input_head" ]]; then
+              head_sha="$(git rev-parse "$input_head")"
+              head_label="$input_head"
+            else
+              head_sha="$(git rev-parse HEAD)"
+              head_label="HEAD"
+            fi
+          fi
+
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "base_label=$base_label" >> "$GITHUB_OUTPUT"
+          echo "head_label=$head_label" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
+      - name: Collect diff inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+
+          git diff --name-only "${{ steps.range.outputs.base_sha }}" "${{ steps.range.outputs.head_sha }}" \
+            | sed '/^\s*$/d' > artifacts/changed-files.txt || true
+
+          git ls-files > artifacts/tracked-files.txt
+
+      - name: Build readiness summary
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          BASE_LABEL: ${{ steps.range.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.range.outputs.head_label }}
+          PR_NUMBER: ${{ steps.range.outputs.pr_number }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          python <<'PY'
+          import json
+          import os
+          import re
+          from collections import Counter
+          from pathlib import Path
+
+          repo_root = Path(".")
+          artifacts_dir = Path("artifacts")
+
+          changed_files = []
+          changed_file_path = artifacts_dir / "changed-files.txt"
+          if changed_file_path.exists():
+            changed_files = [
+              line.strip()
+              for line in changed_file_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          tracked_files = []
+          tracked_file_path = artifacts_dir / "tracked-files.txt"
+          if tracked_file_path.exists():
+            tracked_files = [
+              line.strip()
+              for line in tracked_file_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          changed_set = set(changed_files)
+          tracked_set = set(tracked_files)
+
+          required_context_records = [
+            "CURRENT/HANDOFF_PACKET.md",
+            "CURRENT/CURRENT_PHASE.md",
+            "CURRENT/CURRENT_PRIORITIES.md",
+            "CURRENT/ACTIVE_WORK.md",
+            "CURRENT/BLOCKERS.md",
+            "CURRENT/OPEN_QUESTIONS.md",
+            "CURRENT/RECENT_CHANGES.md",
+            "CURRENT/NEXT_ACTIONS.md",
+            "SYNC/SOURCE_SYNC_STATUS.md",
+            "SYNC/DOCS_SYNC_STATUS.md",
+            "SYNC/DRIFT_LOG.md",
+            "SYNC/LAST_VERIFIED_AREAS.md",
+            "SYSTEM/AUTOMATION_BLUEPRINT.md",
+            "SYSTEM/WORKFLOW_MANIFEST.md",
+            "SYSTEM/REPO_MAP.md",
+            "SYSTEM/ARCHITECTURE_SUMMARY.md",
+          ]
+
+          placeholder_tokens = [
+            "todo",
+            "tbd",
+            "fixme",
+            "placeholder",
+            "fill this in",
+            "to be written",
+            "to be completed",
+            "xxx",
+            "???",
+          ]
+
+          def read_text(path_str: str):
+            path = repo_root / path_str
+            if not path.exists():
+              return None
+            try:
+              return path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+              return None
+
+          def file_metrics(path_str: str):
+            text = read_text(path_str)
+            exists = text is not None
+            if not exists:
+              return {
+                "path": path_str,
+                "exists": False,
+                "char_count": 0,
+                "line_count": 0,
+                "heading_count": 0,
+                "bullet_count": 0,
+                "placeholder_hits": 0,
+                "nontrivial": False,
+              }
+
+            lowered = text.lower()
+            lines = text.splitlines()
+            heading_count = sum(1 for line in lines if line.startswith("#"))
+            bullet_count = sum(
+              1 for line in lines
+              if line.lstrip().startswith("- ") or line.lstrip().startswith("* ")
+          )
+            placeholder_hits = sum(lowered.count(token) for token in placeholder_tokens)
+            nontrivial = len(text.strip()) >= 40 and heading_count >= 1
+
+            return {
+              "path": path_str,
+              "exists": True,
+              "char_count": len(text),
+              "line_count": len(lines),
+              "heading_count": heading_count,
+              "bullet_count": bullet_count,
+              "placeholder_hits": placeholder_hits,
+              "nontrivial": nontrivial,
+            }
+
+          file_state = {path: file_metrics(path) for path in required_context_records}
+
+          missing_records = [path for path, info in file_state.items() if not info["exists"]]
+          minimal_records = [path for path, info in file_state.items() if info["exists"] and not info["nontrivial"]]
+          placeholder_records = [path for path, info in file_state.items() if info["exists"] and info["placeholder_hits"] > 0]
+
+          current_records = [
+            "CURRENT/HANDOFF_PACKET.md",
+            "CURRENT/CURRENT_PHASE.md",
+            "CURRENT/CURRENT_PRIORITIES.md",
+            "CURRENT/ACTIVE_WORK.md",
+            "CURRENT/BLOCKERS.md",
+            "CURRENT/OPEN_QUESTIONS.md",
+            "CURRENT/RECENT_CHANGES.md",
+            "CURRENT/NEXT_ACTIONS.md",
+          ]
+          sync_records = [
+            "SYNC/SOURCE_SYNC_STATUS.md",
+            "SYNC/DOCS_SYNC_STATUS.md",
+            "SYNC/DRIFT_LOG.md",
+            "SYNC/LAST_VERIFIED_AREAS.md",
+          ]
+          system_records = [
+            "SYSTEM/AUTOMATION_BLUEPRINT.md",
+            "SYSTEM/WORKFLOW_MANIFEST.md",
+            "SYSTEM/REPO_MAP.md",
+            "SYSTEM/ARCHITECTURE_SUMMARY.md",
+          ]
+
+          def group_ready(paths):
+            return all(file_state[path]["exists"] and file_state[path]["nontrivial"] for path in paths)
+
+          current_ready = group_ready(current_records)
+          sync_ready = group_ready(sync_records)
+          system_ready = group_ready(system_records)
+          handoff_ready = file_state["CURRENT/HANDOFF_PACKET.md"]["exists"] and file_state["CURRENT/HANDOFF_PACKET.md"]["nontrivial"]
+
+          warnings = []
+          review_targets = []
+
+          def add_warning(message: str):
+            if message not in warnings:
+              warnings.append(message)
+
+          def add_target(path: str, reason: str):
+            candidate = {"path": path, "reason": reason}
+            if candidate not in review_targets:
+              review_targets.append(candidate)
+
+          if missing_records:
+            for path in missing_records:
+              add_target(path, "Required continuity record is missing and should be created or restored.")
+
+          if minimal_records:
+            for path in minimal_records:
+              add_target(path, "Required continuity record appears unusually minimal and should be reviewed.")
+
+          if placeholder_records:
+            for path in placeholder_records:
+              add_target(path, "Placeholder-style text was detected and should be reviewed for completeness.")
+
+          if "CURRENT/HANDOFF_PACKET.md" in changed_set and not (
+            "CURRENT/RECENT_CHANGES.md" in changed_set or "CURRENT/NEXT_ACTIONS.md" in changed_set
+          ):
+            add_warning("`CURRENT/HANDOFF_PACKET.md` changed without a corresponding `CURRENT/RECENT_CHANGES.md` or `CURRENT/NEXT_ACTIONS.md` update.")
+            add_target("CURRENT/RECENT_CHANGES.md", "Handoff updates should usually align with recorded recent changes.")
+            add_target("CURRENT/NEXT_ACTIONS.md", "Handoff updates should usually align with current next actions.")
+
+          if "SYNC/DRIFT_LOG.md" in changed_set and not (
+            "SYNC/SOURCE_SYNC_STATUS.md" in changed_set or "SYNC/DOCS_SYNC_STATUS.md" in changed_set
+          ):
+            add_warning("`SYNC/DRIFT_LOG.md` changed without an accompanying `SYNC/SOURCE_SYNC_STATUS.md` or `SYNC/DOCS_SYNC_STATUS.md` update.")
+            add_target("SYNC/SOURCE_SYNC_STATUS.md", "Drift changes may require source sync reconciliation.")
+            add_target("SYNC/DOCS_SYNC_STATUS.md", "Drift changes may require docs sync reconciliation.")
+
+          if (
+            ".github/workflows/context-cross-repo-readiness-summary.yml" in changed_set
+            or any(path.startswith(".github/workflows/") for path in changed_files)
+          ) and not (
+            "SYSTEM/WORKFLOW_MANIFEST.md" in changed_set or "SYSTEM/AUTOMATION_BLUEPRINT.md" in changed_set
+          ):
+            add_warning("Context workflow files changed without a corresponding `SYSTEM/WORKFLOW_MANIFEST.md` or `SYSTEM/AUTOMATION_BLUEPRINT.md` update.")
+            add_target("SYSTEM/WORKFLOW_MANIFEST.md", "Workflow changes should usually be reflected in the workflow manifest.")
+            add_target("SYSTEM/AUTOMATION_BLUEPRINT.md", "Workflow changes should usually be reflected in the automation blueprint.")
+
+          blockers_text = read_text("CURRENT/BLOCKERS.md") or ""
+          open_questions_text = read_text("CURRENT/OPEN_QUESTIONS.md") or ""
+          recent_changes_text = read_text("CURRENT/RECENT_CHANGES.md") or ""
+          next_actions_text = read_text("CURRENT/NEXT_ACTIONS.md") or ""
+          source_sync_text = read_text("SYNC/SOURCE_SYNC_STATUS.md") or ""
+          docs_sync_text = read_text("SYNC/DOCS_SYNC_STATUS.md") or ""
+          drift_log_text = read_text("SYNC/DRIFT_LOG.md") or ""
+          last_verified_text = read_text("SYNC/LAST_VERIFIED_AREAS.md") or ""
+
+          blockers_bullets = sum(
+            1 for line in blockers_text.splitlines()
+            if line.lstrip().startswith("- ") or line.lstrip().startswith("* ")
+          )
+          open_questions_bullets = sum(
+            1 for line in open_questions_text.splitlines()
+            if line.lstrip().startswith("- ") or line.lstrip().startswith("* ")
+          )
+          recent_changes_bullets = sum(
+            1 for line in recent_changes_text.splitlines()
+            if line.lstrip().startswith("- ") or line.lstrip().startswith("* ")
+          )
+          next_actions_bullets = sum(
+            1 for line in next_actions_text.splitlines()
+            if line.lstrip().startswith("- ") or line.lstrip().startswith("* ")
+          )
+
+          bucket_counts = dict(Counter(
+            "current-state" if p.startswith("CURRENT/") else
+            "sync" if p.startswith("SYNC/") else
+            "system" if p.startswith("SYSTEM/") else
+            "bootstrap-prompts" if p.startswith("BOOTSTRAP_PROMPTS/") else
+            "sessions" if p.startswith("SESSIONS/") else
+            "templates" if p.startswith("TEMPLATES/") else
+            "automation" if p.startswith(".github/workflows/") else
+            "root-docs" if p in {"README.md", "AI_RULES.md"} else
+            "misc"
+            for p in changed_files
+          ))
+
+          readiness_level = "green"
+          if missing_records:
+            readiness_level = "red"
+          elif minimal_records or placeholder_records:
+            readiness_level = "yellow"
+          elif not (current_ready and sync_ready and system_ready and handoff_ready):
+            readiness_level = "yellow"
+
+          readiness_summary_points = []
+
+          if current_ready:
+            readiness_summary_points.append("Current-state continuity records are present and nontrivial.")
+          else:
+            readiness_summary_points.append("Some current-state continuity records are missing or unusually minimal.")
+
+          if sync_ready:
+            readiness_summary_points.append("Cross-repo sync records are present and nontrivial.")
+          else:
+            readiness_summary_points.append("Some cross-repo sync records are missing or unusually minimal.")
+
+          if system_ready:
+            readiness_summary_points.append("System-level continuity documents are present and nontrivial.")
+          else:
+            readiness_summary_points.append("Some system-level continuity documents are missing or unusually minimal.")
+
+          if handoff_ready:
+            readiness_summary_points.append("The handoff packet appears present and nontrivial.")
+          else:
+            readiness_summary_points.append("The handoff packet is missing or unusually minimal.")
+
+          if blockers_bullets > 0:
+            readiness_summary_points.append(f"Blockers are currently recorded with `{blockers_bullets}` bullet entries.")
+          else:
+            readiness_summary_points.append("No explicit blocker bullets were detected in `CURRENT/BLOCKERS.md`.")
+
+          if open_questions_bullets > 0:
+            readiness_summary_points.append(f"Open questions are currently recorded with `{open_questions_bullets}` bullet entries.")
+          else:
+            readiness_summary_points.append("No explicit open-question bullets were detected in `CURRENT/OPEN_QUESTIONS.md`.")
+
+          if recent_changes_bullets == 0:
+            add_warning("No bullet-style recent changes were detected in `CURRENT/RECENT_CHANGES.md`.")
+            add_target("CURRENT/RECENT_CHANGES.md", "Recent changes should usually contain explicit bullet-style updates.")
+
+          if next_actions_bullets == 0:
+            add_warning("No bullet-style next actions were detected in `CURRENT/NEXT_ACTIONS.md`.")
+            add_target("CURRENT/NEXT_ACTIONS.md", "Next actions should usually contain explicit bullet-style actions.")
+
+          if len(last_verified_text.strip()) < 40:
+            add_warning("`SYNC/LAST_VERIFIED_AREAS.md` appears unusually minimal.")
+            add_target("SYNC/LAST_VERIFIED_AREAS.md", "Last verified areas should usually contain concrete verification scope.")
+
+          if len(source_sync_text.strip()) < 40:
+            add_warning("`SYNC/SOURCE_SYNC_STATUS.md` appears unusually minimal.")
+            add_target("SYNC/SOURCE_SYNC_STATUS.md", "Source sync status should usually contain concrete state.")
+
+          if len(docs_sync_text.strip()) < 40:
+            add_warning("`SYNC/DOCS_SYNC_STATUS.md` appears unusually minimal.")
+            add_target("SYNC/DOCS_SYNC_STATUS.md", "Docs sync status should usually contain concrete state.")
+
+          if len(drift_log_text.strip()) < 20:
+            add_warning("`SYNC/DRIFT_LOG.md` appears unusually minimal.")
+            add_target("SYNC/DRIFT_LOG.md", "Drift log should usually contain concrete reconciliation notes.")
+
+          payload = {
+            "repository": os.environ.get("REPOSITORY", ""),
+            "event_name": os.environ.get("EVENT_NAME", ""),
+            "run_url": f"{os.environ.get('SERVER_URL', '')}/{os.environ.get('REPOSITORY', '')}/actions/runs/{os.environ.get('RUN_ID', '')}",
+            "run_number": os.environ.get("RUN_NUMBER", ""),
+            "ref_name": os.environ.get("REF_NAME", ""),
+            "pull_request_number": os.environ.get("PR_NUMBER", ""),
+            "base": {
+              "label": os.environ.get("BASE_LABEL", ""),
+              "sha": os.environ.get("BASE_SHA", ""),
+            },
+            "head": {
+              "label": os.environ.get("HEAD_LABEL", ""),
+              "sha": os.environ.get("HEAD_SHA", ""),
+            },
+            "changed_file_count": len(changed_files),
+            "changed_files": changed_files,
+            "tracked_file_count": len(tracked_files),
+            "bucket_counts": bucket_counts,
+            "readiness_level": readiness_level,
+            "summary_points": readiness_summary_points,
+            "group_status": {
+              "current_ready": current_ready,
+              "sync_ready": sync_ready,
+              "system_ready": system_ready,
+              "handoff_ready": handoff_ready,
+            },
+            "record_state": file_state,
+            "review_targets": review_targets,
+            "warnings": warnings,
+            "boundary_note": (
+              "This workflow summarizes readiness only from canonical continuity-layer records. "
+              "It does not write to the source repo and does not write to the docs repo."
+            ),
+          }
+
+          json_path = artifacts_dir / "context-cross-repo-readiness-summary.json"
+          json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+          lines = []
+          lines.append("# Context Cross-Repo Readiness Summary")
+          lines.append("")
+          lines.append("> This artifact summarizes cross-repo readiness using only the canonical continuity records in the context repo.")
+          lines.append("")
+          lines.append("## Boundary note")
+          lines.append("")
+          lines.append(payload["boundary_note"])
+          lines.append("")
+          lines.append("## Run")
+          lines.append("")
+          lines.append(f"- **Repository:** `{payload['repository']}`")
+          lines.append(f"- **Trigger:** `{payload['event_name']}`")
+          if payload["pull_request_number"]:
+            lines.append(f"- **Pull request:** `#{payload['pull_request_number']}`")
+          lines.append(f"- **Compare:** `{payload['base']['label']}` → `{payload['head']['label']}`")
+          lines.append(f"- **Base SHA:** `{payload['base']['sha']}`")
+          lines.append(f"- **Head SHA:** `{payload['head']['sha']}`")
+          lines.append(f"- **Changed files:** `{payload['changed_file_count']}`")
+          lines.append(f"- **Tracked files:** `{payload['tracked_file_count']}`")
+          lines.append(f"- **Readiness level:** `{payload['readiness_level']}`")
+          lines.append(f"- **Run URL:** `{payload['run_url']}`")
+          lines.append("")
+          lines.append("## Group readiness")
+          lines.append("")
+          lines.append(f"- **Current-state records ready:** `{'yes' if current_ready else 'no'}`")
+          lines.append(f"- **Sync records ready:** `{'yes' if sync_ready else 'no'}`")
+          lines.append(f"- **System records ready:** `{'yes' if system_ready else 'no'}`")
+          lines.append(f"- **Handoff packet ready:** `{'yes' if handoff_ready else 'no'}`")
+          lines.append("")
+          lines.append("## Summary points")
+          lines.append("")
+          for item in readiness_summary_points:
+            lines.append(f"- {item}")
+          lines.append("")
+          lines.append("## Suggested review targets")
+          lines.append("")
+          if review_targets:
+            for item in review_targets:
+              lines.append(f"- **{item['path']}** — {item['reason']}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Warnings")
+          lines.append("")
+          if warnings:
+            for item in warnings:
+              lines.append(f"- {item}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Record-state snapshot")
+          lines.append("")
+          lines.append("| Record | Exists | Nontrivial | Placeholder hits |")
+          lines.append("|---|---|---|---|")
+          for path in required_context_records:
+            info = file_state[path]
+            lines.append(
+              f"| `{path}` | {'yes' if info['exists'] else 'no'} | {'yes' if info['nontrivial'] else 'no'} | {info['placeholder_hits']} |"
+            )
+          lines.append("")
+          lines.append("## Changed area buckets")
+          lines.append("")
+          if bucket_counts:
+            for bucket, count in sorted(bucket_counts.items()):
+              lines.append(f"- `{bucket}`: {count}")
+          else:
+            lines.append("- No changed files detected.")
+          lines.append("")
+          lines.append("## Changed files")
+          lines.append("")
+          if changed_files:
+            for path in changed_files:
+              lines.append(f"- `{path}`")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Machine-readable artifact")
+          lines.append("")
+          lines.append("- `artifacts/context-cross-repo-readiness-summary.json`")
+
+          md_path = artifacts_dir / "context-cross-repo-readiness-summary.md"
+          md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/context-cross-repo-readiness-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload readiness artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-cross-repo-readiness-summary
+          path: |
+            artifacts/context-cross-repo-readiness-summary.md
+            artifacts/context-cross-repo-readiness-summary.json
+            artifacts/changed-files.txt
+            artifacts/tracked-files.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upsert pull request comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const marker = '<!-- context-cross-repo-readiness-summary -->';
+            const path = 'artifacts/context-cross-repo-readiness-summary.md';
+            let body = fs.readFileSync(path, 'utf8');
+
+            if (body.length > 60000) {
+              body = body.slice(0, 59000) + '\n\n_Comment truncated. See workflow artifacts for full summary._';
+            }
+
+            body = `${marker}\n${body}`;
+
+            const issue_number = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100
+              }
+            );
+
+            const existing = comments.find(comment =>
+              comment.user &&
+              comment.user.type === 'Bot' &&
+              typeof comment.body === 'string' &&
+              comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }

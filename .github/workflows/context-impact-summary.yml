@@ -1,0 +1,502 @@
+name: Context Impact Summary
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    branches:
+      - main
+      - master
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Optional base ref or SHA to diff from"
+        required: false
+        default: ""
+      head_ref:
+        description: "Optional head ref or SHA to diff to"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: context-impact-summary-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  summarize-context-impact:
+    name: Summarize continuity-layer impact
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve diff range
+        id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base_sha="${{ github.event.pull_request.base.sha }}"
+            head_sha="${{ github.event.pull_request.head.sha }}"
+            base_label="${{ github.event.pull_request.base.ref }}"
+            head_label="${{ github.event.pull_request.head.ref }}"
+            pr_number="${{ github.event.pull_request.number }}"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            base_sha="${{ github.event.before }}"
+            head_sha="${{ github.sha }}"
+            base_label="${{ github.event.repository.default_branch }}"
+            head_label="${{ github.ref_name }}"
+            pr_number=""
+
+            if [[ "$base_sha" == "$ZERO_SHA" || -z "$base_sha" ]]; then
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+              fi
+            fi
+          else
+            input_base="${{ github.event.inputs.base_ref }}"
+            input_head="${{ github.event.inputs.head_ref }}"
+            pr_number=""
+
+            if [[ -n "$input_base" ]]; then
+              base_sha="$(git rev-parse "$input_base")"
+              base_label="$input_base"
+            else
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+                base_label="HEAD~1"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+                base_label="initial-commit"
+              fi
+            fi
+
+            if [[ -n "$input_head" ]]; then
+              head_sha="$(git rev-parse "$input_head")"
+              head_label="$input_head"
+            else
+              head_sha="$(git rev-parse HEAD)"
+              head_label="HEAD"
+            fi
+          fi
+
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "base_label=$base_label" >> "$GITHUB_OUTPUT"
+          echo "head_label=$head_label" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
+      - name: Collect changed files
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+
+          git diff --name-only "${{ steps.range.outputs.base_sha }}" "${{ steps.range.outputs.head_sha }}" \
+            | sed '/^\s*$/d' > artifacts/changed-files.txt || true
+
+          if [[ -s artifacts/changed-files.txt ]]; then
+            count="$(wc -l < artifacts/changed-files.txt | tr -d ' ')"
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "count=$count" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate context impact summary
+        id: summary
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          BASE_LABEL: ${{ steps.range.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.range.outputs.head_label }}
+          PR_NUMBER: ${{ steps.range.outputs.pr_number }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          python <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          artifacts_dir = Path("artifacts")
+          changed_file_path = artifacts_dir / "changed-files.txt"
+          changed_files = []
+
+          if changed_file_path.exists():
+            changed_files = [
+              line.strip()
+              for line in changed_file_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          changed_set = set(changed_files)
+          lowered_paths = [p.lower() for p in changed_files]
+
+          def bucket_for(path: str) -> str:
+            if path.startswith("CURRENT/"):
+              return "current-state"
+            if path.startswith("SYSTEM/"):
+              return "system"
+            if path.startswith("SYNC/"):
+              return "sync"
+            if path.startswith("BOOTSTRAP_PROMPTS/"):
+              return "bootstrap-prompts"
+            if path.startswith("SESSIONS/"):
+              return "sessions"
+            if path.startswith("TEMPLATES/"):
+              return "templates"
+            if path.startswith(".github/workflows/"):
+              return "automation"
+            if path == "README.md" or path == "AI_RULES.md":
+              return "root-docs"
+            return "misc"
+
+          def any_match(predicate):
+            return any(predicate(p) for p in changed_files)
+
+          signals = {
+            "current_state": any_match(lambda p: p.startswith("CURRENT/")),
+            "handoff_packet": "CURRENT/HANDOFF_PACKET.md" in changed_set,
+            "sync_records": any_match(lambda p: p.startswith("SYNC/")),
+            "system_docs": any_match(lambda p: p.startswith("SYSTEM/")),
+            "repo_map_or_architecture": any_match(
+              lambda p: p in {
+                "SYSTEM/REPO_MAP.md",
+                "SYSTEM/ARCHITECTURE_SUMMARY.md",
+                "SYSTEM/PROJECT_CONTEXT.md",
+                "SYSTEM/SYSTEM_INVARIANTS.md",
+                "SYSTEM/AUTOMATION_BLUEPRINT.md",
+                "SYSTEM/WORKFLOW_MANIFEST.md",
+              }
+            ),
+            "bootstrap_prompts": any_match(lambda p: p.startswith("BOOTSTRAP_PROMPTS/")),
+            "sessions": any_match(lambda p: p.startswith("SESSIONS/")),
+            "session_index": "SESSIONS/INDEX.md" in changed_set,
+            "templates": any_match(lambda p: p.startswith("TEMPLATES/")),
+            "automation": any_match(lambda p: p.startswith(".github/workflows/")),
+            "root_guidance": any_match(lambda p: p in {"README.md", "AI_RULES.md"}),
+          }
+
+          bucket_counts = dict(Counter(bucket_for(path) for path in changed_files))
+
+          likely_surfaces = []
+          recommendations = []
+          review_targets = []
+
+          def add_once(target_list, value):
+            if value not in target_list:
+              target_list.append(value)
+
+          def add_target(path: str, reason: str):
+            candidate = {"path": path, "reason": reason}
+            if candidate not in review_targets:
+              review_targets.append(candidate)
+
+          if not changed_files:
+            add_once(recommendations, "No changed files were detected in the resolved diff range.")
+          else:
+            add_once(
+              recommendations,
+              "Treat this summary as generated CI output only; it is not itself a canonical continuity record."
+            )
+
+          if signals["current_state"]:
+            add_once(likely_surfaces, "current operational continuity state")
+            add_once(recommendations, "Review whether current-phase, active-work, blockers, open questions, recent changes, and next actions remain internally consistent.")
+            add_target("CURRENT/CURRENT_PHASE.md", "Current-state changes may affect the declared phase.")
+            add_target("CURRENT/ACTIVE_WORK.md", "Current-state changes may affect the active work record.")
+            add_target("CURRENT/RECENT_CHANGES.md", "Current-state changes may require recent changes reconciliation.")
+            add_target("CURRENT/NEXT_ACTIONS.md", "Current-state changes may alter next-step continuity guidance.")
+
+          if signals["handoff_packet"]:
+            add_once(likely_surfaces, "session-to-session handoff continuity")
+            add_once(recommendations, "Check whether the handoff packet still matches recent changes, blockers, and next actions.")
+            add_target("CURRENT/RECENT_CHANGES.md", "Handoff changes should align with recorded recent changes.")
+            add_target("CURRENT/NEXT_ACTIONS.md", "Handoff changes should align with current next actions.")
+
+          if signals["sync_records"]:
+            add_once(likely_surfaces, "cross-repo sync status and drift tracking")
+            add_once(recommendations, "Verify that source/docs sync status and drift records remain mutually consistent.")
+            add_target("SYNC/SOURCE_SYNC_STATUS.md", "Source sync records may need review.")
+            add_target("SYNC/DOCS_SYNC_STATUS.md", "Docs sync records may need review.")
+            add_target("SYNC/DRIFT_LOG.md", "Drift log changes should be checked for reconciliation completeness.")
+
+          if signals["system_docs"]:
+            add_once(likely_surfaces, "long-lived continuity system knowledge")
+            add_once(recommendations, "Review whether long-lived system documents remain aligned with current repo operating reality.")
+
+          if signals["repo_map_or_architecture"]:
+            add_once(likely_surfaces, "repo structure, architecture, and operating-model interpretation")
+            add_once(recommendations, "Check repo map, architecture summary, automation blueprint, and workflow manifest for cross-document consistency.")
+            add_target("SYSTEM/REPO_MAP.md", "Repo structure interpretation may have changed.")
+            add_target("SYSTEM/ARCHITECTURE_SUMMARY.md", "Architecture interpretation may have changed.")
+            add_target("SYSTEM/AUTOMATION_BLUEPRINT.md", "Automation behavior description may need reconciliation.")
+            add_target("SYSTEM/WORKFLOW_MANIFEST.md", "Workflow inventory may need reconciliation.")
+
+          if signals["bootstrap_prompts"]:
+            add_once(likely_surfaces, "new-chat bootstrap and operating prompt behavior")
+            add_once(recommendations, "Verify that bootstrap prompts remain aligned with AI rules and the current operating model.")
+            add_target("AI_RULES.md", "Bootstrap prompt changes may require rule alignment review.")
+            add_target("BOOTSTRAP_PROMPTS/NEW_CHAT_BOOTSTRAP.md", "Bootstrap entrypoint may need reconciliation.")
+
+          if signals["sessions"]:
+            add_once(likely_surfaces, "session history and chronological continuity records")
+            add_once(recommendations, "Check that session index coverage matches session file updates.")
+            add_target("SESSIONS/INDEX.md", "Session record changes should usually be reflected in the index.")
+
+          if signals["templates"]:
+            add_once(likely_surfaces, "template-driven continuity maintenance behavior")
+            add_once(recommendations, "Review template changes for downstream effects on how continuity documents are maintained.")
+            add_target("README.md", "Template changes may require contributor guidance review.")
+
+          if signals["automation"]:
+            add_once(likely_surfaces, "context-repo automation behavior")
+            add_once(recommendations, "Confirm that workflow changes are reflected in workflow manifest and automation blueprint records.")
+            add_target("SYSTEM/WORKFLOW_MANIFEST.md", "Workflow changes may require manifest updates.")
+            add_target("SYSTEM/AUTOMATION_BLUEPRINT.md", "Workflow changes may require blueprint updates.")
+
+          if signals["root_guidance"]:
+            add_once(likely_surfaces, "top-level contributor and AI operating guidance")
+            add_once(recommendations, "Review whether root guidance remains aligned with bootstrap prompts, templates, and current operating rules.")
+
+          if signals["sessions"] and not signals["session_index"]:
+            add_once(recommendations, "Session files changed without a corresponding `SESSIONS/INDEX.md` update; confirm whether the index should be updated.")
+
+          if signals["handoff_packet"] and not (
+            "CURRENT/RECENT_CHANGES.md" in changed_set or "CURRENT/NEXT_ACTIONS.md" in changed_set
+          ):
+            add_once(recommendations, "The handoff packet changed without a corresponding recent-changes or next-actions update; confirm whether that is intentional.")
+
+          if signals["bootstrap_prompts"] and "AI_RULES.md" not in changed_set:
+            add_once(recommendations, "Bootstrap prompts changed without an `AI_RULES.md` change; confirm whether rule guidance remains accurate.")
+
+          if changed_files and not likely_surfaces:
+            add_once(likely_surfaces, "miscellaneous continuity-layer surfaces")
+
+          impact_level = "none"
+          if not changed_files:
+            impact_level = "none"
+          elif signals["repo_map_or_architecture"] or signals["sync_records"] or signals["handoff_packet"] or signals["automation"]:
+            impact_level = "high"
+          elif signals["current_state"] or signals["bootstrap_prompts"] or signals["sessions"] or signals["root_guidance"]:
+            impact_level = "medium"
+          else:
+            impact_level = "low"
+
+          payload = {
+            "repository": os.environ.get("REPOSITORY", ""),
+            "event_name": os.environ.get("EVENT_NAME", ""),
+            "run_url": f"{os.environ.get('SERVER_URL', '')}/{os.environ.get('REPOSITORY', '')}/actions/runs/{os.environ.get('RUN_ID', '')}",
+            "run_number": os.environ.get("RUN_NUMBER", ""),
+            "ref_name": os.environ.get("REF_NAME", ""),
+            "pull_request_number": os.environ.get("PR_NUMBER", ""),
+            "base": {
+              "label": os.environ.get("BASE_LABEL", ""),
+              "sha": os.environ.get("BASE_SHA", ""),
+            },
+            "head": {
+              "label": os.environ.get("HEAD_LABEL", ""),
+              "sha": os.environ.get("HEAD_SHA", ""),
+            },
+            "changed_file_count": len(changed_files),
+            "changed_files": changed_files,
+            "bucket_counts": bucket_counts,
+            "signals": signals,
+            "likely_surfaces": likely_surfaces,
+            "impact_level": impact_level,
+            "recommendations": recommendations,
+            "review_targets": review_targets,
+            "boundary_note": (
+              "This workflow summarizes impact only within the canonical AI continuity and handoff layer. "
+              "It does not write to the source repo and does not write to the docs repo."
+            ),
+          }
+
+          json_path = artifacts_dir / "context-impact-summary.json"
+          json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+          lines = []
+          lines.append("# Context Impact Summary")
+          lines.append("")
+          lines.append("## Boundary note")
+          lines.append("")
+          lines.append(payload["boundary_note"])
+          lines.append("")
+          lines.append("## Run")
+          lines.append("")
+          lines.append(f"- **Repository:** `{payload['repository']}`")
+          lines.append(f"- **Trigger:** `{payload['event_name']}`")
+          if payload["pull_request_number"]:
+            lines.append(f"- **Pull request:** `#{payload['pull_request_number']}`")
+          lines.append(f"- **Compare:** `{payload['base']['label']}` → `{payload['head']['label']}`")
+          lines.append(f"- **Base SHA:** `{payload['base']['sha']}`")
+          lines.append(f"- **Head SHA:** `{payload['head']['sha']}`")
+          lines.append(f"- **Changed files:** `{payload['changed_file_count']}`")
+          lines.append(f"- **Impact level:** `{payload['impact_level']}`")
+          lines.append(f"- **Run URL:** `{payload['run_url']}`")
+          lines.append("")
+          lines.append("## Likely affected surfaces")
+          lines.append("")
+          if likely_surfaces:
+            for surface in likely_surfaces:
+              lines.append(f"- {surface}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Signals")
+          lines.append("")
+          lines.append("| Signal | Detected |")
+          lines.append("|---|---|")
+          for key, label in [
+            ("current_state", "current-state records"),
+            ("handoff_packet", "handoff packet"),
+            ("sync_records", "sync records"),
+            ("system_docs", "system docs"),
+            ("repo_map_or_architecture", "repo map / architecture / automation records"),
+            ("bootstrap_prompts", "bootstrap prompts"),
+            ("sessions", "session records"),
+            ("session_index", "session index"),
+            ("templates", "templates"),
+            ("automation", "automation"),
+            ("root_guidance", "root guidance"),
+          ]:
+            lines.append(f"| {label} | {'yes' if signals[key] else 'no'} |")
+          lines.append("")
+          lines.append("## Suggested review targets")
+          lines.append("")
+          if review_targets:
+            for item in review_targets:
+              lines.append(f"- **{item['path']}** — {item['reason']}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Changed area buckets")
+          lines.append("")
+          if bucket_counts:
+            for bucket, count in sorted(bucket_counts.items()):
+              lines.append(f"- `{bucket}`: {count}")
+          else:
+            lines.append("- No changed files detected.")
+          lines.append("")
+          lines.append("## Recommendations")
+          lines.append("")
+          for item in recommendations:
+            lines.append(f"- {item}")
+          lines.append("")
+          lines.append("## Changed files")
+          lines.append("")
+          if changed_files:
+            for path in changed_files:
+              lines.append(f"- `{path}`")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Machine-readable artifact")
+          lines.append("")
+          lines.append("- `artifacts/context-impact-summary.json`")
+
+          md_path = artifacts_dir / "context-impact-summary.md"
+          md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/context-impact-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload impact summary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-impact-summary
+          path: |
+            artifacts/context-impact-summary.md
+            artifacts/context-impact-summary.json
+            artifacts/changed-files.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upsert pull request comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const marker = '<!-- context-impact-summary -->';
+            const path = 'artifacts/context-impact-summary.md';
+            let body = fs.readFileSync(path, 'utf8');
+
+            if (body.length > 60000) {
+              body = body.slice(0, 59000) + '\n\n_Comment truncated. See workflow artifacts for full summary._';
+            }
+
+            body = `${marker}\n${body}`;
+
+            const issue_number = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100
+              }
+            );
+
+            const existing = comments.find(comment =>
+              comment.user &&
+              comment.user.type === 'Bot' &&
+              typeof comment.body === 'string' &&
+              comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }

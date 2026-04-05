@@ -1,0 +1,213 @@
+name: Context Staleness Check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 9 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: context-staleness-check
+  cancel-in-progress: false
+
+jobs:
+  check-context-staleness:
+    name: Check continuity artifact freshness
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run staleness analysis
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p .artifacts
+
+          python <<'PY'
+          from pathlib import Path
+          from datetime import datetime, timezone
+          import re
+          import sys
+
+          ROOT = Path(".")
+          today = datetime.now(timezone.utc).date()
+
+          files_to_check = [
+              ("CURRENT/HANDOFF_PACKET.md", 7, "critical"),
+              ("CURRENT/CURRENT_PHASE.md", 30, "important"),
+              ("CURRENT/CURRENT_PRIORITIES.md", 14, "critical"),
+              ("CURRENT/ACTIVE_WORK.md", 14, "critical"),
+              ("CURRENT/NEXT_ACTIONS.md", 14, "critical"),
+              ("CURRENT/RECENT_CHANGES.md", 14, "critical"),
+              ("CURRENT/BLOCKERS.md", 14, "important"),
+              ("CURRENT/OPEN_QUESTIONS.md", 14, "important"),
+              ("SYNC/SOURCE_SYNC_STATUS.md", 21, "important"),
+              ("SYNC/DOCS_SYNC_STATUS.md", 21, "important"),
+              ("SYNC/DRIFT_LOG.md", 21, "important"),
+              ("SYNC/LAST_VERIFIED_AREAS.md", 21, "important"),
+          ]
+
+          date_pattern = re.compile(r"\*\*Date last updated:\*\*\s*([0-9]{4}-[0-9]{2}-[0-9]{2})")
+          placeholder_patterns = [
+              re.compile(r"\[insert .*?\]", re.IGNORECASE),
+              re.compile(r"YYYY-MM-DD"),
+              re.compile(r"\[name\]"),
+              re.compile(r"\[title\]"),
+              re.compile(r"\[brief .*?\]", re.IGNORECASE),
+          ]
+
+          report_lines = []
+          report_lines.append("# Context Staleness Report")
+          report_lines.append("")
+          report_lines.append(f"- Run date: {today.isoformat()}")
+          report_lines.append("")
+
+          severe_failures = []
+          warnings = []
+
+          def nonempty_line_count(text: str) -> int:
+              return sum(1 for line in text.splitlines() if line.strip())
+
+          def extract_date(text: str):
+              m = date_pattern.search(text)
+              if not m:
+                  return None
+              try:
+                  return datetime.strptime(m.group(1), "%Y-%m-%d").date()
+              except ValueError:
+                  return None
+
+          report_lines.append("## File Freshness")
+          report_lines.append("")
+
+          for relpath, max_age_days, severity in files_to_check:
+              path = ROOT / relpath
+              if not path.exists():
+                  msg = f"Missing required file: `{relpath}`"
+                  report_lines.append(f"- ❌ {msg}")
+                  severe_failures.append(msg)
+                  continue
+
+              text = path.read_text(encoding="utf-8")
+              updated = extract_date(text)
+              placeholder_hits = sum(1 for p in placeholder_patterns if p.search(text))
+              lines = nonempty_line_count(text)
+
+              file_notes = []
+
+              if updated is None:
+                  file_notes.append("missing usable `Date last updated` field")
+                  age = None
+              else:
+                  age = (today - updated).days
+                  if age > max_age_days:
+                      file_notes.append(f"stale ({age} days old; threshold {max_age_days})")
+
+              if lines < 8:
+                  file_notes.append(f"very short ({lines} non-empty lines)")
+
+              if placeholder_hits > 0:
+                  file_notes.append(f"contains {placeholder_hits} obvious placeholder pattern(s)")
+
+              if not file_notes:
+                  age_text = f"{age} days old" if updated is not None else "date unknown"
+                  report_lines.append(f"- ✅ `{relpath}` looks usable ({age_text})")
+              else:
+                  joined = "; ".join(file_notes)
+                  marker = "⚠️"
+                  report_lines.append(f"- {marker} `{relpath}` — {joined}")
+
+                  if severity == "critical":
+                      warnings.append(f"{relpath}: {joined}")
+                  else:
+                      warnings.append(f"{relpath}: {joined}")
+
+          report_lines.append("")
+          report_lines.append("## Consistency Heuristics")
+          report_lines.append("")
+
+          # Simple consistency checks
+          handoff = (ROOT / "CURRENT/HANDOFF_PACKET.md").read_text(encoding="utf-8") if (ROOT / "CURRENT/HANDOFF_PACKET.md").exists() else ""
+          active = (ROOT / "CURRENT/ACTIVE_WORK.md").read_text(encoding="utf-8") if (ROOT / "CURRENT/ACTIVE_WORK.md").exists() else ""
+          next_actions = (ROOT / "CURRENT/NEXT_ACTIONS.md").read_text(encoding="utf-8") if (ROOT / "CURRENT/NEXT_ACTIONS.md").exists() else ""
+          priorities = (ROOT / "CURRENT/CURRENT_PRIORITIES.md").read_text(encoding="utf-8") if (ROOT / "CURRENT/CURRENT_PRIORITIES.md").exists() else ""
+
+          if "Immediate Next Action" not in handoff:
+              warnings.append("CURRENT/HANDOFF_PACKET.md: missing 'Immediate Next Action' section marker")
+              report_lines.append("- ⚠️ `CURRENT/HANDOFF_PACKET.md` may not contain an obvious immediate-next-action section")
+          else:
+              report_lines.append("- ✅ handoff contains an immediate-next-action section marker")
+
+          if "Immediate Next Actions" not in active:
+              warnings.append("CURRENT/ACTIVE_WORK.md: missing 'Immediate Next Actions' section marker")
+              report_lines.append("- ⚠️ `CURRENT/ACTIVE_WORK.md` may not contain an obvious immediate-next-actions section")
+          else:
+              report_lines.append("- ✅ active work contains an immediate-next-actions section marker")
+
+          if "Immediate Action Queue" not in next_actions:
+              warnings.append("CURRENT/NEXT_ACTIONS.md: missing 'Immediate Action Queue' section marker")
+              report_lines.append("- ⚠️ `CURRENT/NEXT_ACTIONS.md` may not contain an obvious immediate action queue section")
+          else:
+              report_lines.append("- ✅ next actions contains an immediate action queue section marker")
+
+          if "## 1." not in priorities:
+              warnings.append("CURRENT/CURRENT_PRIORITIES.md: missing obvious priority ordering marker")
+              report_lines.append("- ⚠️ `CURRENT/CURRENT_PRIORITIES.md` may not contain obvious ordered priorities")
+          else:
+              report_lines.append("- ✅ priorities contains at least one ordered priority marker")
+
+          report_lines.append("")
+          report_lines.append("## Summary")
+          report_lines.append("")
+          report_lines.append(f"- Warning count: {len(warnings)}")
+          report_lines.append(f"- Severe failure count: {len(severe_failures)}")
+
+          if not warnings and not severe_failures:
+              report_lines.append("- Overall status: healthy")
+          elif severe_failures:
+              report_lines.append("- Overall status: failing")
+          else:
+              report_lines.append("- Overall status: warning")
+
+          report_lines.append("")
+          report_lines.append("## Follow-Up Suggestions")
+          report_lines.append("")
+          if not warnings and not severe_failures:
+              report_lines.append("- No immediate continuity hygiene action required.")
+          else:
+              report_lines.append("- Review the warning items in this report.")
+              report_lines.append("- Refresh stale `CURRENT/*` files first.")
+              report_lines.append("- Refresh `SYNC/*` files if recent repo activity occurred.")
+              report_lines.append("- Remove or replace obvious placeholders in live operational files.")
+
+          Path(".artifacts/context-staleness-report.md").write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+
+          # Fail only for severe structural problems, not normal staleness warnings
+          if severe_failures:
+              print("Severe failures detected:", file=sys.stderr)
+              for item in severe_failures:
+                  print(f"- {item}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload staleness report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-staleness-report
+          path: .artifacts/context-staleness-report.md
+
+      - name: Print report to job summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat .artifacts/context-staleness-report.md >> "$GITHUB_STEP_SUMMARY"
